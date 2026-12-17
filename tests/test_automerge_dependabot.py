@@ -141,6 +141,66 @@ class DecidirTests(unittest.TestCase):
         self.assertTrue(any("entra" in m for m in motivos))
 
 
+class TransitivaMaiorComCveGraveTests(unittest.TestCase):
+    """Caso real (dojo #70 e mais quatro): django 6.1.2 → 6.1.4 verde, parado por jiter 0.18 → 0.19."""
+
+    REQ = "django==6.1.2\nanthropic==2.3.0\n"
+    LOCK = "django==6.1.2 \\\n    --hash=sha256:aa\njiter==0.18.0 \\\n    --hash=sha256:bb\n"
+    VUL = ("django", "6.1.2", "GHSA-dj01-0000-0000", ["CVE-2026-0001"])
+
+    def _decidir(self):
+        return mod.decidir(
+            ARQS,
+            self.REQ,
+            self.REQ.replace("6.1.2", "6.1.4"),
+            self.LOCK,
+            self.LOCK.replace("6.1.2", "6.1.4").replace("0.18.0", "0.19.0"),
+            auditoria(self.VUL),
+            auditoria(),
+        )
+
+    def test_regra_nao_afrouxa(self):
+        ok, motivos, _ = self._decidir()
+        self.assertFalse(ok)
+        self.assertEqual(mod.so_transitiva_maior(motivos), motivos)
+
+    def test_comentario_diz_que_a_cve_critica_esta_parada_pela_transitiva(self):
+        _, motivos, resumo = self._decidir()
+        nota = mod.pior_nota(mod.corrigidas(auditoria(self.VUL), auditoria()), {"GHSA-dj01-0000-0000": "critical"}.get)
+        self.assertEqual(nota, "critical")
+        texto = mod.texto_revisao(motivos, resumo, nota)
+        self.assertTrue(texto.startswith("**Auto-merge de CVE: não."))
+        self.assertIn("CVE critical parada por causa de transitiva `jiter` (0.18.0 → 0.19.0); revise e faça merge", texto)
+        self.assertIn("revise e faça merge", texto)
+        self.assertIn("CVE-2026-0001", texto)
+        self.assertIn("- pacote do lock `jiter`", texto)
+
+    def test_cve_media_mantem_o_comentario_simples(self):
+        _, motivos, resumo = self._decidir()
+        texto = mod.texto_revisao(motivos, resumo, "medium")
+        self.assertNotIn("parada por causa", texto)
+        self.assertTrue(texto.startswith("**Auto-merge de CVE: não.** Fica para revisão humana"))
+
+    def test_sem_nota_publicada_conta_como_alta(self):
+        nota = mod.pior_nota({("django", frozenset({"PYSEC-1"}))}, lambda g: "")
+        self.assertEqual(nota, "high")
+
+    def test_outro_motivo_junto_nao_e_so_transitiva(self):
+        motivos = ["pacote do lock `jiter` muda de versão maior (0.18.0 → 0.19.0)",
+                   "atualiza dependência direta sem CVE na main (não é só correção): anthropic"]
+        self.assertEqual(mod.so_transitiva_maior(motivos), [])
+        self.assertNotIn("parada por causa", mod.texto_revisao(motivos, [], "critical"))
+
+    def test_major_na_direta_nao_e_so_transitiva(self):
+        ok, motivos, _ = mod.decidir(
+            ARQS, REQ_BASE, REQ_BASE.replace("2.31.0", "3.0.0"),
+            LOCK_BASE, LOCK_BASE.replace("2.31.0", "3.0.0"),
+            auditoria(VUL_REQUESTS), auditoria(),
+        )
+        self.assertFalse(ok)
+        self.assertEqual(mod.so_transitiva_maior(motivos), [])
+
+
 class HelpTests(unittest.TestCase):
     def test_help(self):
         self.assertEqual(mod.main(["--help"]), 0)

@@ -22,6 +22,12 @@ O CI inteiro já passou (testes, e2e, mypy, Sonar etc.), e a proteção da main
 continua valendo no merge, que exige o mesmo SHA auditado
 (`--match-head-commit`).
 
+A regra 5 não afrouxa sozinha. Mas quando ela é o ÚNICO motivo, só por
+transitiva, e o PR corrige CVE high/critical, o comentário diz isso com todas
+as letras ("CVE critical parada por causa de transitiva X") e o log do job
+ganha um aviso: foi assim que o bump do Django 6.1.4 ficou dias verde e parado
+em cinco apps em 12/2026, por causa do `jiter` 0.18 → 0.19.
+
 Depois do merge, dispara o CI da main (workflow_dispatch): merge feito com o
 GITHUB_TOKEN não gera evento de push, e sem CI na main o CD não roda. É a mesma
 causa do arq #65. Se o PR estiver atrás da main (proteção "strict"), atualiza o
@@ -46,6 +52,10 @@ LOCK = "requirements.lock"
 ARQUIVOS_PERMITIDOS = {REQUIREMENTS, LOCK}
 MARCA = "<!-- automerge-cve -->"
 AUTOR = "dependabot[bot]"
+MOTIVO_TRANSITIVA = "pacote do lock"
+ORDEM = {"low": 1, "medium": 2, "moderate": 2, "high": 3, "critical": 4}
+# Sem GHSA ou sem resposta da API: conta como alta, como na auditoria agendada.
+SEM_NOTA = "high"
 USO = (
     "uso: automerge_dependabot.py [--seco]  (lê GITHUB_REPOSITORY, HEAD_BRANCH, HEAD_SHA, GH_TOKEN)"
 )
@@ -91,6 +101,52 @@ def _mesma(v: tuple[str, frozenset[str]], outras: set[tuple[str, frozenset[str]]
     return any(v[0] == o[0] and v[1] & o[1] for o in outras)
 
 
+def corrigidas(auditoria_base: dict, auditoria_head: dict) -> set[tuple[str, frozenset[str]]]:
+    """Vulnerabilidades do lock da main que o lock do PR não tem mais."""
+    vul_head = vulnerabilidades(auditoria_head)
+    return {v for v in vulnerabilidades(auditoria_base) if not _mesma(v, vul_head)}
+
+
+def so_transitiva_maior(motivos: list[str]) -> list[str]:
+    """Os motivos, se TODOS forem transitiva mudando de versão maior; senão []."""
+    if motivos and all(m.startswith(MOTIVO_TRANSITIVA) for m in motivos):
+        return motivos
+    return []
+
+
+def pior_nota(vulns, consultar) -> str:
+    """Pior severidade (advisory do GitHub) entre as vulnerabilidades; '' se nenhuma."""
+    notas = []
+    for _, ids in vulns:
+        ghsas = [i for i in ids if i.startswith("GHSA-")]
+        achadas = [n for n in (consultar(g) for g in ghsas) if n in ORDEM]
+        notas.append(max(achadas, key=ORDEM.__getitem__) if achadas else SEM_NOTA)
+    return max(notas, key=ORDEM.__getitem__, default="")
+
+
+def texto_revisao(motivos: list[str], resumo: list[str], nota: str) -> str:
+    """Comentário de 'revisão humana', com alerta quando a CVE é grave e só a transitiva segura."""
+    lista = "\n".join(f"- {m}" for m in motivos)
+    transitivas = so_transitiva_maior(motivos)
+    if transitivas and ORDEM.get(nota, 0) >= ORDEM["high"]:
+        nomes = ", ".join(
+            f"{nome} ({versoes})"
+            for nome, versoes in re.findall(r"(`[^`]+`) muda de versão maior \(([^)]*)\)", " ".join(transitivas))
+        )
+        return (
+            f"**Auto-merge de CVE: não. CVE {nota} parada por causa de transitiva {nomes}; "
+            "revise e faça merge.**\n\n"
+            "O PR corrige:\n\n" + "\n".join(f"- {r}" for r in resumo) + "\n\n"
+            "Todas as outras condições valeram (só dependências mudaram, o CI inteiro passou "
+            "neste commit, nenhuma CVE nova). O único bloqueio é a regra de versão maior "
+            "em transitiva, que não é afrouxada sozinha. Risco de esperar: a main segue com "
+            f"a CVE {nota} em produção. Risco de mergear: a transitiva pode ter mudado API que "
+            "o CI não exercita; confira o changelog dela.\n\n"
+            "Fica para revisão humana, porque:\n\n" + lista
+        )
+    return "**Auto-merge de CVE: não.** Fica para revisão humana, porque:\n\n" + lista
+
+
 def _checar_versoes(base: dict[str, str], head: dict[str, str], qual: str) -> list[str]:
     motivos = []
     for nome in sorted(base.keys() & head.keys()):
@@ -124,12 +180,12 @@ def decidir(
     )
 
     motivos += _checar_versoes(diretas_base, diretas_head, "dependência direta")
-    motivos += _checar_versoes(pins(lock_base), pins(lock_head), "pacote do lock")
+    motivos += _checar_versoes(pins(lock_base), pins(lock_head), MOTIVO_TRANSITIVA)
 
     vul_base, vul_head = vulnerabilidades(auditoria_base), vulnerabilidades(auditoria_head)
-    corrigidas = {v for v in vul_base if not _mesma(v, vul_head)}
+    corrige = corrigidas(auditoria_base, auditoria_head)
     novas = {v for v in vul_head if not _mesma(v, vul_base)}
-    if not corrigidas:
+    if not corrige:
         motivos.append(
             "não corrige nenhuma vulnerabilidade conhecida do lock da main (não é PR de CVE)"
         )
@@ -147,7 +203,7 @@ def decidir(
 
     resumo = [
         f"`{p}` {diretas_base.get(p, '')} → {diretas_head.get(p, '')}: " + ", ".join(sorted(i))
-        for p, i in sorted(corrigidas, key=lambda v: (v[0], min(v[1])))
+        for p, i in sorted(corrige, key=lambda v: (v[0], min(v[1])))
     ]
     return (not motivos, motivos, resumo)
 
@@ -189,6 +245,16 @@ def auditar(lock: str) -> dict:
     )
     with open(saida, encoding="utf-8") as f:
         return json.load(f)
+
+
+def severidade_github(ghsa: str) -> str:
+    """Severidade do advisory global do GitHub; '' se não achar."""
+    r = subprocess.run(
+        ["gh", "api", f"/advisories/{ghsa}", "--jq", ".severity"],
+        capture_output=True,
+        text=True,
+    )
+    return r.stdout.strip() if r.returncode == 0 else ""
 
 
 def comentar(repo: str, pr: int, texto: str, seco: bool) -> None:
@@ -258,27 +324,31 @@ def processar(argv: list[str]) -> str:
         return sh("git", "show", f"{ref}:{caminho}", checar=False)
 
     lock_base, lock_head = ler("origin/main", LOCK), ler(sha, LOCK)
+    auditoria_base, auditoria_head = auditar(lock_base), auditar(lock_head)
     ok, motivos, resumo = decidir(
         arquivos,
         ler("origin/main", REQUIREMENTS),
         ler(sha, REQUIREMENTS),
         lock_base,
         lock_head,
-        auditar(lock_base),
-        auditar(lock_head),
+        auditoria_base,
+        auditoria_head,
     )
     print(f"PR #{n} ({sha[:7]}): {'MERGE' if ok else 'revisão humana'}")
     for linha in motivos + resumo:
         print("  -", linha)
 
     if not ok:
-        comentar(
-            repo,
-            n,
-            "**Auto-merge de CVE: não.** Fica para revisão humana, porque:\n\n"
-            + "\n".join(f"- {m}" for m in motivos),
-            seco,
-        )
+        # Severidade só importa para o alerta da transitiva; não consulta à toa.
+        nota = ""
+        if so_transitiva_maior(motivos):
+            nota = pior_nota(corrigidas(auditoria_base, auditoria_head), severidade_github)
+            if ORDEM.get(nota, 0) >= ORDEM["high"]:
+                print(
+                    f"::warning::PR #{n}: CVE {nota} parada só por transitiva de versão maior; "
+                    "revise e faça merge"
+                )
+        comentar(repo, n, texto_revisao(motivos, resumo, nota), seco)
         return f"PR #{n}: revisão humana ({len(motivos)} motivo(s))"
 
     estado = gh_json("pr", "view", str(n), "--repo", repo, "--json", "mergeStateStatus")[
