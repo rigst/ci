@@ -29,15 +29,76 @@ Pacote publicado apenas como sdist precisa de `--sdist-only`: o pip exige
 `--only-binary :all:` junto de `--python-version`, então esses ficam fora da
 resolução e entram fixados na versão declarada, com as dependências deles
 passadas ao resolvedor para que as transitivas não sumam.
+
+Rede: o script roda também no `lock-dependabot.yml`, sem ninguém olhando. Erro
+transitório (conexão, `SSL: UNEXPECTED_EOF_WHILE_READING`, timeout, HTTP 429 ou
+5xx) é tentado de novo com espera crescente; erro definitivo (404, versão sem
+artefato, conflito de resolução) falha na hora. Em 12/2026 um único EOF de SSL
+no PyPI deixou o PR de CVE do Django no dracma vermelho para sempre.
 """
 
 import argparse
+import http.client
 import json
 import pathlib
 import subprocess
 import sys
 import tempfile
+import time
+import urllib.error
 import urllib.request
+
+TENTATIVAS = 5
+ESPERAS = (2, 4, 8, 16)  # segundos entre as tentativas
+TIMEOUT = 30  # segundos por requisição ao PyPI
+# Saída do pip que indica falha de rede, e não de resolução. Sem rede o pip
+# também termina com "Could not find a version", que sozinho seria definitivo.
+SINAIS_DE_REDE = (
+    "Retrying (Retry(",
+    "SSLError",
+    "UNEXPECTED_EOF",
+    "ConnectionError",
+    "ConnectTimeoutError",
+    "ReadTimeoutError",
+    "NewConnectionError",
+    "Read timed out",
+    "Connection reset",
+    "Temporary failure in name resolution",
+    "HTTP error 429",
+    "HTTP error 5",
+    "status code 5",
+)
+
+
+class ErroDefinitivo(Exception):
+    """Falha que não melhora tentando de novo."""
+
+
+def transitorio(erro):
+    """O erro de rede vale outra tentativa?"""
+    if isinstance(erro, urllib.error.HTTPError):  # antes de URLError: é subclasse
+        return erro.code == 429 or erro.code >= 500
+    # URLError (inclui o SSL embrulhado), TimeoutError, ConnectionError e
+    # ssl.SSLError são todos OSError; IncompleteRead/RemoteDisconnected vêm do
+    # http.client quando a conexão cai no meio da resposta.
+    return isinstance(erro, (OSError, http.client.HTTPException))
+
+
+def com_retentativa(fazer, descricao, eh_transitorio=transitorio, dormir=time.sleep):
+    """Chama `fazer()` até TENTATIVAS vezes enquanto o erro for transitório."""
+    for tentativa in range(1, TENTATIVAS + 1):
+        try:
+            return fazer()
+        except Exception as erro:
+            if not eh_transitorio(erro) or tentativa == TENTATIVAS:
+                raise
+            espera = ESPERAS[min(tentativa, len(ESPERAS)) - 1]
+            print(
+                f"  {descricao}: {erro!r}; tentativa {tentativa}/{TENTATIVAS}, de novo em {espera}s",
+                file=sys.stderr,
+            )
+            dormir(espera)
+    raise AssertionError("inalcançável")
 
 
 def argumentos():
@@ -63,31 +124,72 @@ def normalizar(nome):
     return nome.lower().replace("_", "-")
 
 
-def resolver(requisitos, python_version, destino_relatorio):
-    """Roda o resolvedor do pip sem instalar nada e devolve o relatório JSON."""
+class FalhaDoPip(Exception):
+    def __init__(self, codigo, saida):
+        super().__init__(f"pip saiu com {codigo}")
+        self.saida = saida
+
+
+def _pip_transitorio(erro):
+    return isinstance(erro, FalhaDoPip) and any(s in erro.saida for s in SINAIS_DE_REDE)
+
+
+def resolver(requisitos, python_version, destino_relatorio, rodar=subprocess.run, dormir=time.sleep):
+    """Roda o resolvedor do pip sem instalar nada e grava o relatório JSON.
+
+    O pip já tenta de novo por conta própria (`--retries`), mas não em todo
+    erro de TLS; a resolução inteira é refeita se a saída dele for de rede.
+    """
     with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False) as f:
         f.write("\n".join(requisitos) + "\n")
         caminho = f.name
-    with tempfile.TemporaryDirectory() as alvo:
-        subprocess.run(
-            [
-                sys.executable, "-m", "pip", "install",
-                "--dry-run", "--quiet", "--ignore-installed",
-                "--python-version", python_version,
-                "--only-binary", ":all:",
-                "--target", alvo,
-                "--report", str(destino_relatorio),
-                "-r", caminho,
-            ],
-            check=True,
-        )
+
+    def uma_vez():
+        with tempfile.TemporaryDirectory() as alvo:
+            r = rodar(
+                [
+                    sys.executable, "-m", "pip", "install",
+                    "--dry-run", "--quiet", "--ignore-installed",
+                    "--retries", "5", "--timeout", str(TIMEOUT),
+                    "--python-version", python_version,
+                    "--only-binary", ":all:",
+                    "--target", alvo,
+                    "--report", str(destino_relatorio),
+                    "-r", caminho,
+                ],
+                capture_output=True, text=True, check=False,
+            )
+        sys.stderr.write(r.stdout + r.stderr)
+        if r.returncode:
+            raise FalhaDoPip(r.returncode, r.stdout + r.stderr)
+
+    try:
+        com_retentativa(uma_vez, "pip install --dry-run", eh_transitorio=_pip_transitorio, dormir=dormir)
+    except FalhaDoPip as erro:
+        raise SystemExit(f"o pip não resolveu as dependências ({erro}); saída acima") from erro
 
 
-def hashes_de(nome, versao):
+def hashes_de(nome, versao, abrir=urllib.request.urlopen, dormir=time.sleep):
     """Colhe do PyPI o sha256 de todos os artefatos publicados de uma versão."""
     url = f"https://pypi.org/pypi/{nome}/{versao}/json"
-    with urllib.request.urlopen(url) as r:  # noqa: S310 — host fixo, https
-        info = json.load(r)
+
+    def consultar():
+        try:
+            with abrir(url, timeout=TIMEOUT) as r:  # host fixo, https
+                return json.load(r)
+        except urllib.error.HTTPError as erro:
+            if not transitorio(erro):
+                raise ErroDefinitivo(f"PyPI respondeu {erro.code} para {nome}=={versao}") from erro
+            raise
+
+    try:
+        info = com_retentativa(consultar, f"{nome}=={versao}", dormir=dormir)
+    except ErroDefinitivo as erro:
+        raise SystemExit(str(erro)) from erro
+    except (OSError, http.client.HTTPException) as erro:
+        raise SystemExit(
+            f"PyPI inacessível para {nome}=={versao} depois de {TENTATIVAS} tentativas: {erro!r}"
+        ) from erro
     digests = sorted({a["digests"]["sha256"] for a in info.get("urls") or []})
     if not digests:
         raise SystemExit(f"sem artefatos publicados para {nome}=={versao}")
