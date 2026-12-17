@@ -22,11 +22,23 @@ que o CD instala com `--require-hashes`), e:
 O pip-audit às vezes devolve o mesmo advisory duas vezes para um pacote (uma
 por id PYSEC, outra pelo alias). Os achados são agrupados pelo conjunto de
 identificadores, então cada vulnerabilidade conta uma vez.
+
+Com `--repo NOME=OWNER/REPO`, a issue também diz **qual PR resolve e por que
+ele está parado**: para cada pacote vulnerável, os PRs abertos do Dependabot
+no app que sobem aquele pacote, há quantos dias estão abertos, o estado do CI
+(e quais jobs falharam) e os motivos do último comentário "Auto-merge de CVE:
+não". PR de CVE high/critical parado só por transitiva de versão maior vai para
+o topo da issue. Em 12/2026 a issue só dizia "suba o django", e o PR que fazia
+isso ficou dias verde e parado em cinco apps sem ninguém ver.
+
+`--seco` imprime o corpo de cada issue em vez de mexer nelas (só lê a API).
 """
 
 import argparse
+import datetime
 import json
 import pathlib
+import re
 import subprocess
 import sys
 
@@ -35,6 +47,11 @@ ORDEM = {"low": 1, "medium": 2, "moderate": 2, "high": 3, "critical": 4}
 # Sem GHSA não há severidade publicada. Conta como alta: melhor uma issue a
 # mais do que uma CVE sem nota passar em silêncio.
 SEM_NOTA = "high"
+DEPENDABOT = "dependabot[bot]"
+AUTOMERGE_NAO = "Auto-merge de CVE: não"
+# Motivo do automerge_dependabot.py para transitiva que muda de versão maior.
+MOTIVO_TRANSITIVA = re.compile(r"^pacote do lock (`[^`]+`) muda de versão maior \(([^)]*)\)")
+CHECK_FALHOU = {"failure", "timed_out", "cancelled", "action_required", "startup_failure", "stale"}
 
 
 def argumentos(argv=None):
@@ -48,6 +65,14 @@ def argumentos(argv=None):
         help="Severidade mínima que faz o script sair com 1 (padrão: high).",
     )
     p.add_argument("--issues", default="", metavar="OWNER/REPO", help="Repositório onde manter as issues. Vazio: só relatório.")
+    p.add_argument(
+        "--repo", action="append", default=[], metavar="NOME=OWNER/REPO",
+        help="Repositório do app, para achar os PRs do Dependabot que resolvem. Pode repetir.",
+    )
+    p.add_argument(
+        "--seco", action="store_true",
+        help="Imprime o corpo de cada issue em vez de abrir/editar/fechar (ignora --issues).",
+    )
     p.add_argument(
         "--resumo", action="store_true",
         help="Imprime no fim o resumo em Markdown (o workflow redireciona para $GITHUB_STEP_SUMMARY).",
@@ -92,8 +117,199 @@ def classificar(lista, consultar=severidade_github):
     return lista
 
 
-def corpo_issue(app, lista):
+# ------------------------------------------------ PRs do Dependabot no app
+
+
+def nome_canonico(nome):
+    return re.sub(r"[-_.]+", "-", nome).lower()
+
+
+def gh_api(caminho):
+    return json.loads(_gh("api", caminho) or "null")
+
+
+def bumps(arquivos):
+    """{pacote: versão nova} pelas linhas `+pacote==versão` do diff de requirements.*."""
+    novas = {}
+    for f in arquivos:
+        if not f["filename"].startswith("requirements"):
+            continue
+        for linha in (f.get("patch") or "").splitlines():
+            m = re.match(r"^\+([A-Za-z0-9][A-Za-z0-9._-]*)(?:\[[^\]]*\])?\s*==\s*([^\s;\\]+)", linha)
+            if m:
+                novas[nome_canonico(m.group(1))] = m.group(2)
+    return novas
+
+
+def estado_ci(checks):
+    """('verde'|'vermelho'|'rodando'|'sem CI', [(job que falhou, url)])."""
+    if not checks:
+        return "sem CI", []
+    falhas = [(c["name"], c.get("html_url") or "") for c in checks if c.get("conclusion") in CHECK_FALHOU]
+    if falhas:
+        return "vermelho", sorted(falhas)
+    if any(c.get("status") != "completed" for c in checks):
+        return "rodando", []
+    return "verde", []
+
+
+def motivos_automerge(comentarios):
+    """Motivos (itens da lista) do último comentário 'Auto-merge de CVE: não'; None se não houver."""
+    ultimo = None
+    for c in comentarios:
+        if AUTOMERGE_NAO in (c.get("body") or ""):
+            ultimo = c["body"]
+    if ultimo is None:
+        return None
+    return [linha[2:].strip() for linha in ultimo.splitlines() if linha.startswith("- ")]
+
+
+def so_transitiva(motivos):
+    """[(`pacote`, 'a → b')] se TODOS os motivos forem transitiva de versão maior; senão []."""
+    casadas = [MOTIVO_TRANSITIVA.match(m) for m in motivos or []]
+    if casadas and all(casadas):
+        return [m.groups() for m in casadas]
+    return []
+
+
+def prs_dependabot(repo, api=gh_api, agora=None):
+    """PRs de pip abertos pelo Dependabot no app, com o que sobem, CI e motivo de estar parado."""
+    agora = agora or datetime.datetime.now(datetime.UTC)
+    prs = []
+    for pr in api(f"repos/{repo}/pulls?state=open&per_page=100") or []:
+        if pr["user"]["login"] != DEPENDABOT or not pr["head"]["ref"].startswith("dependabot/pip/"):
+            continue
+        n, sha = pr["number"], pr["head"]["sha"]
+        aberto = datetime.datetime.fromisoformat(pr["created_at"].replace("Z", "+00:00"))
+        ci, falhas = estado_ci(api(f"repos/{repo}/commits/{sha}/check-runs?per_page=100")["check_runs"])
+        prs.append({
+            "numero": n,
+            "url": pr["html_url"],
+            "titulo": pr["title"],
+            "dias": (agora - aberto).days,
+            "bumps": bumps(api(f"repos/{repo}/pulls/{n}/files?per_page=100") or []),
+            "ci": ci,
+            "falhas": falhas,
+            "motivos": motivos_automerge(api(f"repos/{repo}/issues/{n}/comments?per_page=100") or []),
+        })
+    return sorted(prs, key=lambda p: p["numero"])
+
+
+def _alvo(achados_do_pacote):
+    """Menor versão que corrige todos os achados do pacote; None se algum não tiver correção."""
+    alvos = []
+    for a in achados_do_pacote:
+        atual = _chave_versao(a["versao"])
+        acima = [f for f in a["correcao"] if _chave_versao(f) > atual]
+        if not acima:
+            return None
+        alvos.append(min(acima, key=_chave_versao))
+    return max(alvos, key=_chave_versao) if alvos else None
+
+
+def casar_prs(lista, prs):
+    """Por pacote vulnerável: (achados, pior nota, alvo, [(pr, versão nova, corrige?)])."""
+    por_pacote = {}
+    for a in lista:
+        por_pacote.setdefault(nome_canonico(a["pacote"]), []).append(a)
+    casos = []
+    for pacote, achs in sorted(por_pacote.items()):
+        alvo = _alvo(achs)
+        nota = max((a["severidade"] for a in achs), key=ORDEM.get)
+        quem = []
+        for pr in prs:
+            nova = pr["bumps"].get(pacote)
+            if nova:
+                corrige = alvo is not None and _chave_versao(nova) >= _chave_versao(alvo)
+                quem.append((pr, nova, corrige))
+        casos.append({"pacote": achs[0]["pacote"], "nota": nota, "alvo": alvo, "prs": quem})
+    return casos
+
+
+def _ci_texto(pr):
+    if pr["ci"] != "vermelho":
+        return pr["ci"]
+    jobs = ", ".join(f"[{nome}]({url})" if url else nome for nome, url in pr["falhas"])
+    return f"vermelho: {jobs}"
+
+
+def _parado_texto(pr):
+    if pr["ci"] == "vermelho":
+        if any("regenerar lock" in nome for nome, _ in pr["falhas"]):
+            # Os dois casos reais de 12/2026 no dracma: EOF de SSL no PyPI (#32)
+            # e versão que exige Python mais novo que o de produção (#38).
+            return (
+                "o lock não foi regenerado: veja o log do job (erro de rede → re-rode o job; "
+                "versão sem artefato para o Python de produção → o bump não serve)"
+            )
+        return "CI vermelho"
+    if pr["ci"] == "rodando":
+        return "CI ainda rodando"
+    if pr["motivos"]:
+        return "auto-merge recusou: " + "; ".join(pr["motivos"])
+    if pr["motivos"] is not None:
+        return "auto-merge recusou (sem motivo listado)"
+    return "sem decisão do auto-merge (app sem o workflow, ou ainda não rodou)"
+
+
+def parados_por_transitiva(casos):
+    """(caso, pr, versão nova, transitivas) de cada PR que corrige CVE high/critical
+    e só não foi mergeado por transitiva de versão maior."""
+    achados_ = []
+    for caso in casos:
+        if ORDEM[caso["nota"]] < ORDEM["high"]:
+            continue
+        for pr, nova, corrige in caso["prs"]:
+            transitivas = so_transitiva(pr["motivos"])
+            if corrige and transitivas:
+                nomes = ", ".join(f"{nome} ({versoes})" for nome, versoes in transitivas)
+                achados_.append((caso, pr, nova, nomes))
+    return achados_
+
+
+def destaques(casos):
+    return [
+        f"> **CVE {caso['nota']} parada por causa de transitiva {nomes}:** "
+        f"[#{pr['numero']}]({pr['url']}) sobe `{caso['pacote']}` para {nova}, "
+        f"CI {pr['ci']}, aberto há {pr['dias']} dia(s). Revise e faça merge."
+        for caso, pr, nova, nomes in parados_por_transitiva(casos)
+    ]
+
+
+def secao_prs(casos, erro=None):
+    if erro:
+        return ["", f"_Não consegui consultar os PRs do Dependabot do app: {erro}_"]
     linhas = [
+        "", "### PRs do Dependabot que resolvem", "",
+        "| pacote | PR | sobe para | corrige? | aberto há | CI | por que está parado |",
+        "|---|---|---|---|---|---|---|",
+    ]
+    for caso in casos:
+        if not caso["prs"]:
+            linhas.append(
+                f"| {caso['pacote']} | nenhum PR aberto do Dependabot sobe este pacote | — | — | — | — | "
+                "corrigir à mão (fixar no `requirements.txt` e regenerar o lock) |"
+            )
+        for pr, nova, corrige in caso["prs"]:
+            celulas = [
+                caso["pacote"],
+                f"[#{pr['numero']}]({pr['url']})",
+                nova,
+                "sim" if corrige else f"não (precisa >= {caso['alvo'] or '?'})",
+                f"{pr['dias']} dia(s)",
+                _ci_texto(pr),
+                _parado_texto(pr),
+            ]
+            linhas.append("| " + " | ".join(c.replace("|", "\\|") for c in celulas) + " |")
+    return linhas
+
+
+def corpo_issue(app, lista, casos=None, erro_prs=None):
+    linhas = []
+    topo = destaques(casos or [])
+    if topo:
+        linhas += ["> [!CAUTION]", *[f"{t}\n>" for t in topo[:-1]], topo[-1], ""]
+    linhas += [
         f"Auditoria agendada do `requirements.lock` da main de **{app}** (o que o CD instala em produção).",
         "",
         "| severidade | pacote | versão | advisory | corrigido em |",
@@ -112,6 +328,8 @@ def corpo_issue(app, lista):
     if minimos:
         linhas += ["", "**Para zerar:** " + ", ".join(f"`{p}>={v}`" for p, v in sorted(minimos.items()))]
         linhas += ["", "Pacote transitivo também se fixa no `requirements.txt` e o lock é regenerado com `gerar_lock.py`."]
+    if casos is not None or erro_prs:
+        linhas += secao_prs(casos or [], erro_prs)
     linhas += ["", "_Atualizada sozinha pelo workflow `auditoria-dependencias` do rigst/ci; fecha quando o lock fica limpo._"]
     return "\n".join(linhas)
 
@@ -143,10 +361,9 @@ def issue_aberta(repo, app):
     return None
 
 
-def sincronizar_issue(repo, app, lista):
+def sincronizar_issue(repo, app, lista, corpo):
     numero = issue_aberta(repo, app)
     if lista:
-        corpo = corpo_issue(app, lista)
         if numero:
             _gh("issue", "edit", str(numero), "-R", repo, "--title", titulo(app, lista), "--body-file", "-", entrada=corpo)
             return f"#{numero} atualizada"
@@ -176,7 +393,8 @@ def main(argv=None):
         print("nenhum --app informado", file=sys.stderr)
         return 2
     limite = ORDEM.get(args.fail_on, 99)
-    resumo = ["## Auditoria do lock da main", "", "| app | achados | pior | issue |", "|---|---|---|---|"]
+    repos = dict(r.partition("=")[::2] for r in args.repo)
+    resumo = ["## Auditoria do lock da main", "", "| app | achados | pior | issue | PR parado |", "|---|---|---|---|---|"]
     reprovados = []
     for item in args.app:
         app, _, caminho = item.partition("=")
@@ -184,12 +402,31 @@ def main(argv=None):
         if arquivo is None or not arquivo.is_file():
             # O workflow não conseguiu auditar (lock ausente, PyPI fora). Isso
             # é falha da auditoria, não "app limpo": não fecha issue nenhuma.
-            resumo.append(f"| {app} | auditoria não rodou | ? | — |")
+            resumo.append(f"| {app} | auditoria não rodou | ? | — | — |")
             reprovados.append(app)
             continue
         lista = classificar(achados(json.loads(arquivo.read_text(encoding="utf-8"))))
-        estado = sincronizar_issue(args.issues, app, lista) if args.issues else "—"
-        resumo.append(f"| {app} | {len(lista)} | {pior(lista) or 'limpo'} | {estado} |")
+        casos, erro_prs = None, None
+        if lista and app in repos:
+            # Consultar os PRs é ajuda, não portão: erro aqui não derruba a auditoria.
+            try:
+                casos = casar_prs(lista, prs_dependabot(repos[app]))
+            except (subprocess.CalledProcessError, KeyError, TypeError, ValueError) as erro:
+                erro_prs = (getattr(erro, "stderr", "") or repr(erro)).strip()[-300:]
+        corpo = corpo_issue(app, lista, casos, erro_prs) if lista else ""
+        if args.seco:
+            estado = "seco"
+            if lista:
+                print(f"\n===== issue de {app}: {titulo(app, lista)}\n{corpo}\n=====\n")
+        elif args.issues:
+            estado = sincronizar_issue(args.issues, app, lista, corpo)
+        else:
+            estado = "—"
+        parados = "; ".join(
+            f"#{pr['numero']} (CVE {caso['nota']}, transitiva {nomes})"
+            for caso, pr, _, nomes in parados_por_transitiva(casos or [])
+        ) or "—"
+        resumo.append(f"| {app} | {len(lista)} | {pior(lista) or 'limpo'} | {estado} | {parados} |")
         print(f"{app}: {len(lista)} achado(s), pior {pior(lista) or 'nenhum'}; issue: {estado}")
         if lista and ORDEM[pior(lista)] >= limite:
             reprovados.append(app)

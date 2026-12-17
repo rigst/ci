@@ -1,8 +1,10 @@
 """Testes da auditoria agendada dos locks (`scripts/auditar_locks.py`).
 
-Sem rede: a severidade é injetada e as issues não são tocadas (sem --issues).
+Sem rede: a severidade e as respostas da API do GitHub (PRs, checks,
+comentários) são injetadas, e as issues não são tocadas (sem --issues).
 """
 
+import datetime
 import json
 import subprocess
 import sys
@@ -78,6 +80,154 @@ class CorpoTests(unittest.TestCase):
         corpo = al.corpo_issue("divisor", lista)
         self.assertIn("`pypdf>=6.21.3`", corpo)
         self.assertEqual(al.titulo("divisor", lista), "[auditoria] divisor: 3 vulnerabilidade(s) no lock da main (pior: high)")
+
+
+AGORA = datetime.datetime(2026, 12, 17, 12, 0, tzinfo=datetime.UTC)
+COMENTARIO_JITER = (
+    "<!-- automerge-cve -->\n**Auto-merge de CVE: não.** Fica para revisão humana, porque:\n\n"
+    "- pacote do lock `jiter` muda de versão maior (0.18.0 → 0.19.0)"
+)
+PATCH_DJANGO = "@@ -1,3 +1,3 @@\n-django==6.1.2\n+django==6.1.4\n anthropic==2.3.0"
+
+
+def pr_api(n, ref, criado, titulo="deps: bump", autor="dependabot[bot]"):
+    return {"number": n, "html_url": f"https://github.com/rigst/app/pull/{n}", "title": titulo,
+            "created_at": criado, "user": {"login": autor}, "head": {"ref": ref, "sha": f"sha{n}"}}
+
+
+def check(nome, conclusao="success", status="completed"):
+    return {"name": nome, "status": status, "conclusion": conclusao,
+            "html_url": f"https://github.com/rigst/app/actions/runs/1/job/{abs(hash(nome)) % 1000}"}
+
+
+class ApiFalsa:
+    """Responde caminhos da API do GitHub a partir de um dicionário; registra as chamadas."""
+
+    def __init__(self, respostas):
+        self.respostas = respostas
+        self.chamadas = []
+
+    def __call__(self, caminho):
+        self.chamadas.append(caminho)
+        for prefixo, valor in self.respostas.items():
+            if caminho.startswith(prefixo):
+                return valor
+        raise AssertionError(f"caminho inesperado: {caminho}")
+
+
+def api_dojo(comentarios=(COMENTARIO_JITER,), checks=None):
+    """dojo #70 como estava em 17/12/2026: django 6.1.2 → 6.1.4, verde, parado pelo jiter."""
+    return ApiFalsa({
+        "repos/rigst/dojo/pulls?state=open": [
+            pr_api(70, "dependabot/pip/django-6.1.4", "2026-12-13T06:14:05Z", "deps: bump django from 6.1.2 to 6.1.4"),
+            pr_api(65, "dependabot/github_actions/actions-57a4b98239", "2026-11-15T15:22:48Z"),
+            pr_api(9, "feature/x", "2026-12-01T00:00:00Z", autor="rod"),
+        ],
+        "repos/rigst/dojo/commits/sha70/check-runs": {"check_runs": checks if checks is not None else [
+            check("ci / pytest + cobertura"), check("lock / regenerar lock"), check("ci / layout (Playwright)", "skipped"),
+        ]},
+        "repos/rigst/dojo/pulls/70/files": [
+            {"filename": "requirements.txt", "patch": PATCH_DJANGO},
+            {"filename": "requirements.lock", "patch": "-jiter==0.18.0 \\\n+jiter==0.19.0 \\\n+Django==6.1.4 \\"},
+        ],
+        "repos/rigst/dojo/issues/70/comments": [{"body": "Quality Gate passed"}, *({"body": c} for c in comentarios)],
+    })
+
+
+def achados_django(nota="critical", fix=("6.1.4",)):
+    lista = al.achados(saida(dep("Django", "6.1.2", vuln("PYSEC-2026-9", ["GHSA-dj", "CVE-2026-9"], fix))))
+    return al.classificar(lista, consultar=lambda g: nota)
+
+
+class PrsDependabotTests(unittest.TestCase):
+    def test_so_prs_de_pip_do_dependabot(self):
+        prs = al.prs_dependabot("rigst/dojo", api=api_dojo(), agora=AGORA)
+        self.assertEqual([p["numero"] for p in prs], [70])
+        pr = prs[0]
+        self.assertEqual(pr["dias"], 4)
+        self.assertEqual(pr["ci"], "verde")
+        self.assertEqual(pr["bumps"], {"django": "6.1.4", "jiter": "0.19.0"})
+        self.assertEqual(pr["motivos"], ["pacote do lock `jiter` muda de versão maior (0.18.0 → 0.19.0)"])
+
+    def test_ci_vermelho_lista_os_jobs_que_falharam(self):
+        checks = [check("ci / pytest + cobertura", "failure"), check("ci / e2e (Playwright)", "failure"),
+                  check("ci / ruff (lint)")]
+        pr = al.prs_dependabot("rigst/dojo", api=api_dojo(comentarios=(), checks=checks), agora=AGORA)[0]
+        self.assertEqual(pr["ci"], "vermelho")
+        self.assertEqual([n for n, _ in pr["falhas"]], ["ci / e2e (Playwright)", "ci / pytest + cobertura"])
+        self.assertIsNone(pr["motivos"])
+
+    def test_ci_rodando_e_sem_ci(self):
+        self.assertEqual(al.estado_ci([check("ci / CI", None, "in_progress")])[0], "rodando")
+        self.assertEqual(al.estado_ci([])[0], "sem CI")
+
+    def test_ultimo_comentario_de_automerge_e_o_que_vale(self):
+        velho = "<!-- automerge-cve -->\n**Auto-merge de CVE: não.** ...\n\n- o lock do PR traz vulnerabilidade nova: x"
+        motivos = al.motivos_automerge([{"body": velho}, {"body": COMENTARIO_JITER}])
+        self.assertEqual(len(motivos), 1)
+        self.assertIn("jiter", motivos[0])
+
+
+class CasarPrsTests(unittest.TestCase):
+    def _casos(self, nota="critical", fix=("6.1.4",), **kw):
+        prs = al.prs_dependabot("rigst/dojo", api=api_dojo(**kw), agora=AGORA)
+        return al.casar_prs(achados_django(nota, fix), prs)
+
+    def test_pr_que_sobe_o_pacote_vulneravel_e_casado(self):
+        caso = self._casos()[0]
+        self.assertEqual(caso["alvo"], "6.1.4")
+        (pr, nova, corrige), = caso["prs"]
+        self.assertEqual((pr["numero"], nova, corrige), (70, "6.1.4", True))
+
+    def test_pr_que_nao_chega_na_correcao(self):
+        (_, _, corrige), = self._casos(fix=("6.1.5",))[0]["prs"]
+        self.assertFalse(corrige)
+
+    def test_corpo_destaca_cve_critica_parada_por_transitiva_no_topo(self):
+        corpo = al.corpo_issue("dojo", achados_django(), self._casos())
+        primeira = corpo.splitlines()[0:2]
+        self.assertEqual(primeira[0], "> [!CAUTION]")
+        self.assertIn("CVE critical parada por causa de transitiva `jiter` (0.18.0 → 0.19.0)", primeira[1])
+        self.assertIn("[#70](https://github.com/rigst/app/pull/70)", primeira[1])
+        self.assertIn("aberto há 4 dia(s)", primeira[1])
+        self.assertIn("Revise e faça merge", primeira[1])
+        self.assertIn("### PRs do Dependabot que resolvem", corpo)
+        self.assertIn("auto-merge recusou: pacote do lock `jiter`", corpo)
+
+    def test_cve_media_nao_vai_para_o_topo(self):
+        corpo = al.corpo_issue("dojo", achados_django("medium"), self._casos(nota="medium"))
+        self.assertNotIn("[!CAUTION]", corpo)
+        self.assertIn("[#70]", corpo)
+
+    def test_outro_motivo_alem_da_transitiva_nao_vai_para_o_topo(self):
+        outro = COMENTARIO_JITER + "\n- atualiza dependência direta sem CVE na main (não é só correção): anthropic"
+        corpo = al.corpo_issue("dojo", achados_django(), self._casos(comentarios=(outro,)))
+        self.assertNotIn("[!CAUTION]", corpo)
+
+    def test_lock_que_nao_regenerou_aponta_o_job_e_o_que_fazer(self):
+        # Caso do dracma: o lock-dependabot caiu com EOF de SSL no PyPI e o PR ficou vermelho.
+        casos = self._casos(comentarios=(), checks=[check("lock / regenerar lock", "failure"),
+                                                     check("ci / lock com hashes", "failure")])
+        corpo = al.corpo_issue("dracma", achados_django(), casos)
+        self.assertIn("vermelho: [ci / lock com hashes](", corpo)
+        self.assertIn("[lock / regenerar lock](", corpo)
+        self.assertIn("o lock não foi regenerado: veja o log do job", corpo)
+        self.assertNotIn("[!CAUTION]", corpo)
+
+    def test_pacote_sem_pr_pede_correcao_a_mao(self):
+        lista = al.classificar(al.achados(saida(dep("brotli", "1.2.0", vuln("PYSEC-1", ["GHSA-b"], ["1.2.1"])))),
+                               consultar=lambda g: "high")
+        casos = al.casar_prs(lista, al.prs_dependabot("rigst/dojo", api=api_dojo(), agora=AGORA))
+        corpo = al.corpo_issue("dojo", lista, casos)
+        self.assertIn("| brotli | nenhum PR aberto do Dependabot sobe este pacote |", corpo)
+
+    def test_erro_na_api_vira_aviso_no_corpo(self):
+        corpo = al.corpo_issue("dojo", achados_django(), None, "HTTP 502")
+        self.assertIn("Não consegui consultar os PRs do Dependabot do app: HTTP 502", corpo)
+        self.assertIn("| critical | Django |", corpo)
+
+    def test_sem_repo_o_corpo_fica_como_antes(self):
+        self.assertNotIn("PRs do Dependabot", al.corpo_issue("dojo", achados_django()))
 
 
 class LinhaDeComandoTests(unittest.TestCase):
