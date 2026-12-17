@@ -1600,13 +1600,34 @@ cada app, baixa o `requirements.lock` da main (o que o CD instala) e roda o
   Dependabot; o pip-audit não dá severidade);
 - mantém **uma issue por app** aqui, rótulo `auditoria-dependencias`, com a
   versão mínima que zera tudo; fecha sozinha quando o lock fica limpo;
-- deixa o job vermelho com achado `high` ou pior (o GitHub manda e-mail).
+- deixa o job vermelho com achado `high` ou pior (o GitHub manda e-mail);
+- diz **qual PR resolve e por que está parado**: para cada pacote vulnerável,
+  os PRs de pip abertos pelo Dependabot no app que sobem aquele pacote, se a
+  versão nova corrige tudo, há quantos dias estão abertos, o CI (verde,
+  vermelho com link de cada job que falhou, rodando) e os motivos do último
+  comentário "Auto-merge de CVE: não". Pacote sem PR aparece como "corrigir à
+  mão";
+- põe no **topo** da issue (bloco `[!CAUTION]`) o PR que corrige CVE high ou
+  critical e só não foi mergeado por transitiva de versão maior (9.5).
+
+Em 12/2026 a issue só dizia `django>=6.1.4`, e o PR que fazia exatamente isso
+ficou dias verde e parado em cinco apps por causa do `jiter` 0.18 → 0.19.
+Erro ao consultar a API dos apps vira uma linha de aviso na issue; não derruba
+a auditoria.
 
 A lista de apps fica no próprio workflow (`APPS`). Para rodar sob demanda:
 
 ```bash
 gh workflow run auditoria-dependencias.yml --repo rigst/ci
 gh workflow run auditoria-dependencias.yml --repo rigst/ci -f fail-on=critical
+```
+
+Para ver o corpo das issues sem mexer nelas (só lê a API), com os JSON do
+pip-audit numa pasta `auditoria/`:
+
+```bash
+python CLONE_DO_CI/scripts/auditar_locks.py --seco --resumo \
+  --app dojo=auditoria/dojo.json --repo dojo=rigst/dojo
 ```
 
 Isto não substitui a auditoria noturna dos venvs no servidor (seção 6): ela
@@ -1640,6 +1661,17 @@ Depois, copiar `examples/caller-lock-dependabot.yml` para
 `.github/workflows/lock-dependabot.yml` do app, com o SHA do `rigst/ci` e a
 versão de Python **de produção** (a do cabeçalho do `requirements.lock`; o
 `sistema_arq` usa 3.14 e `--sdist-only ofxparse=beautifulsoup4,lxml,six`).
+
+Rede: o `gerar_lock.py` tenta de novo erro transitório do PyPI (conexão, EOF
+de SSL, timeout, HTTP 429/5xx) até 5 vezes, esperando 2/4/8/16 s, com timeout
+de 30 s por requisição; a resolução do pip (`--retries 5 --timeout 30`) é
+refeita inteira se a saída dele for de rede. Erro definitivo falha na hora:
+404, versão sem artefato, conflito de resolução, versão que exige outro Python.
+Antes disso, um único `SSL: UNEXPECTED_EOF_WHILE_READING` deixou o PR de CVE
+do Django no dracma (#32) vermelho para sempre. Se o job `lock / regenerar
+lock` ainda assim falhar, o log diz qual dos dois foi: rede → *Re-run failed
+jobs*; definitivo (ex.: dracma #38, `django-unfold` 0.112 só para Python ≥ 3.13)
+→ o bump não serve para o Python de produção.
 
 O que esperar num PR do Dependabot: o CI roda e reprova no lock; em paralelo
 este workflow empurra o commit do lock; o CI roda de novo e passa. O
@@ -1689,7 +1721,15 @@ app via `workflow_run` quando o CI do PR termina **verde**) roda
 5. nada muda de versão maior, nem transitiva (`X.*` → `Y.*`; em `0.x` a minor
    conta), e nenhuma dependência direta entra ou sai.
 
-Senão, ele comenta no PR o motivo e não mexe. O merge usa
+Senão, ele comenta no PR o motivo e não mexe. Comentário ninguém lê; por isso,
+quando o **único** motivo é transitiva de versão maior (regra 5) e o PR corrige
+CVE high ou critical (nota do advisory do GitHub; sem nota conta como high), o
+comentário começa com "CVE critical parada por causa de transitiva `jiter`
+(0.18.0 → 0.19.0); revise e faça merge", explica o risco de esperar e o de
+mergear, o log do job ganha um `::warning::` e a auditoria diária (9.1) põe o
+PR no topo da issue do app. A regra em si **não afrouxa**: quem decide é
+humano. Para esse caso: ler o changelog da transitiva, conferir que o CI
+inteiro passou no commit e fazer o merge à mão. O merge usa
 `--match-head-commit` (só o SHA auditado) e passa pela proteção da main, que
 continua exigindo todos os checks. O código do PR nunca é executado aqui, só
 lido com `git show`; o workflow roda com o da main (`workflow_run`).
@@ -1709,7 +1749,9 @@ branch do Dependabot e `seco` marcado.
 
 Validado em casos reais: o bump do pypdf 6.20.1 → 6.21.4 do divisor_pdf (14
 CVEs) seria mergeado; o PR semanal agrupado do trilhas (#52, com anthropic
-0.x → 2.x, django-redis 6 → 7) vai para revisão.
+0.x → 2.x, django-redis 6 → 7) vai para revisão. O dojo #70 (django
+6.1.2 → 6.1.4, CVE critical) vai para revisão só pelo `jiter` 0.18 → 0.19, e é
+o caso que o alerta acima descreve.
 
 ## 10. Cabeçalhos de segurança e varreduras do GitHub
 
