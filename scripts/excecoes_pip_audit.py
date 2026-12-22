@@ -70,47 +70,56 @@ def _data(valor):
     return None
 
 
+def _problemas(e, nome, hoje):
+    """Mensagens de erro de uma entrada já reconhecida como tabela."""
+    problemas = []
+    sobrando = sorted(set(e) - CHAVES)
+    if sobrando:
+        problemas.append(f"{nome}: chave desconhecida {', '.join(sobrando)} (aceitas: {', '.join(sorted(CHAVES))})")
+    if not ID_VALIDO.match(str(e.get("id", "")).strip()):
+        problemas.append(f"{nome}: id {e.get('id')!r} inválido; use CVE-AAAA-NNNN, GHSA-xxxx-xxxx-xxxx ou PYSEC-AAAA-N")
+    if not str(e.get("pacote", "")).strip():
+        problemas.append(f"{nome}: sem `pacote`")
+    if not str(e.get("motivo", "")).strip():
+        problemas.append(f"{nome}: sem `motivo`; exceção precisa de justificativa escrita")
+    problema_data = _problema_da_data(e.get("expira"), nome, hoje)
+    if problema_data:
+        problemas.append(problema_data)
+    return problemas
+
+
+def _problema_da_data(valor, nome, hoje):
+    expira = _data(valor)
+    limite = hoje + datetime.timedelta(days=VALIDADE_MAXIMA)
+    if expira is None:
+        return f"{nome}: `expira` ausente ou inválida ({valor!r}); use AAAA-MM-DD"
+    if expira < hoje:
+        return f"{nome} venceu em {expira.isoformat()}; atualize o pacote ou renove com justificativa"
+    if expira > limite:
+        return (
+            f"{nome}: `expira` {expira.isoformat()} passa do máximo de {VALIDADE_MAXIMA} dias "
+            f"(até {limite.isoformat()}); renove perto do vencimento, com motivo atualizado"
+        )
+    return ""
+
+
 def validar(entradas, hoje):
     """(vigentes, erros). Cada vigente: dict com id, pacote, motivo, expira (date), dias."""
-    vigentes, erros = [], []
-    limite = hoje + datetime.timedelta(days=VALIDADE_MAXIMA)
     if not isinstance(entradas, list):
         return [], [f"`excecao` precisa ser uma lista de tabelas (`[[excecao]]`) em {ARQUIVO}"]
+    vigentes, erros = [], []
     for n, e in enumerate(entradas, 1):
         if not isinstance(e, dict):
             erros.append(f"exceção nº {n} não é uma tabela")
             continue
         id_ = str(e.get("id", "")).strip()
-        nome = f"exceção de {id_ or f'nº {n}'}"
-        problemas = []
-        sobrando = sorted(set(e) - CHAVES)
-        if sobrando:
-            problemas.append(f"{nome}: chave desconhecida {', '.join(sobrando)} (aceitas: {', '.join(sorted(CHAVES))})")
-        if not ID_VALIDO.match(id_):
-            problemas.append(f"{nome}: id {id_!r} inválido; use CVE-AAAA-NNNN, GHSA-xxxx-xxxx-xxxx ou PYSEC-AAAA-N")
-        pacote = str(e.get("pacote", "")).strip()
-        if not pacote:
-            problemas.append(f"{nome}: sem `pacote`")
-        motivo = str(e.get("motivo", "")).strip()
-        if not motivo:
-            problemas.append(f"{nome}: sem `motivo`; exceção precisa de justificativa escrita")
-        expira = _data(e.get("expira"))
-        if expira is None:
-            problemas.append(f"{nome}: `expira` ausente ou inválida ({e.get('expira')!r}); use AAAA-MM-DD")
-        elif expira < hoje:
-            problemas.append(
-                f"{nome} venceu em {expira.isoformat()}; atualize o pacote ou renove com justificativa"
-            )
-        elif expira > limite:
-            problemas.append(
-                f"{nome}: `expira` {expira.isoformat()} passa do máximo de {VALIDADE_MAXIMA} dias "
-                f"(até {limite.isoformat()}); renove perto do vencimento, com motivo atualizado"
-            )
+        problemas = _problemas(e, f"exceção de {id_ or f'nº {n}'}", hoje)
         if problemas:
             erros += problemas
             continue
+        expira = _data(e["expira"])
         vigentes.append({
-            "id": id_, "pacote": pacote, "motivo": motivo,
+            "id": id_, "pacote": str(e["pacote"]).strip(), "motivo": str(e["motivo"]).strip(),
             "expira": expira, "dias": (expira - hoje).days,
         })
     return vigentes, erros
@@ -170,20 +179,7 @@ def _correcoes(a):
     return ", ".join(a["correcao"]) or "sem correção publicada"
 
 
-def aplicar(caminho_auditoria, caminho_excecoes, rotulo, codigo_pip_audit, hoje, saida=print):
-    """Veredito de um passo do pip-audit. Devolve (código de saída, relatório)."""
-    vigentes, erros, existe = carregar(caminho_excecoes, hoje)
-    auditoria = pathlib.Path(caminho_auditoria)
-    if not auditoria.is_file():
-        saida(f"pip-audit ({rotulo}) não gerou {auditoria}; veredito é o código de saída dele ({codigo_pip_audit}).")
-        for e in erros:
-            saida(f"::error::{e}")
-        return (codigo_pip_audit or (1 if erros else 0)), None
-    dados = json.loads(auditoria.read_text(encoding="utf-8"))
-    deps = dados.get("dependencies", dados if isinstance(dados, list) else [])
-    restantes, ignorados, usados = separar(dados, vigentes)
-    vulneraveis = {d.get("name") for d in deps if d.get("vulns")}
-    saida(f"{rotulo}: {len(deps)} pacote(s) auditado(s), {len(vulneraveis)} com vulnerabilidade conhecida.")
+def _imprimir_achados(restantes, ignorados, rotulo, saida):
     for a in restantes:
         saida(f"  {a['pacote']} {a['versao']}  {a['id']}  -> {_correcoes(a)}")
     for a in ignorados:
@@ -197,20 +193,20 @@ def aplicar(caminho_auditoria, caminho_excecoes, rotulo, codigo_pip_audit, hoje,
         )
     if restantes and rotulo == "lock":
         saida("Transitiva vulnerável: fixe a versão corrigida no requirements.txt e regenere o lock.")
-    for e in erros:
-        saida(f"::error::{e}")
+
+
+def _veredito(existe, restantes, ignorados, erros, codigo_pip_audit):
     if not existe:
-        codigo = codigo_pip_audit
-    elif not restantes and not ignorados and codigo_pip_audit:
+        return codigo_pip_audit
+    if not restantes and not ignorados and codigo_pip_audit:
         # pip-audit falhou sem achado nenhum no JSON: não é vulnerabilidade, e
         # a exceção não tem o que perdoar.
-        saida(f"pip-audit ({rotulo}) saiu com {codigo_pip_audit} sem achado no JSON; mantendo a falha.")
-        codigo = codigo_pip_audit
-    else:
-        codigo = 1 if restantes or erros else 0
-    if existe and not erros and ignorados and not restantes:
-        saida(f"{rotulo}: todos os achados cobertos por exceção vigente; passo aprovado com aviso.")
-    relatorio = {
+        return codigo_pip_audit
+    return 1 if restantes or erros else 0
+
+
+def _relatorio(rotulo, existe, erros, ignorados, vigentes, usados):
+    return {
         "rotulo": rotulo,
         "existe": existe,
         "erros": erros,
@@ -226,39 +222,69 @@ def aplicar(caminho_auditoria, caminho_excecoes, rotulo, codigo_pip_audit, hoje,
             for e in vigentes
         ],
     }
-    return codigo, relatorio
+
+
+def aplicar(caminho_auditoria, caminho_excecoes, rotulo, codigo_pip_audit, hoje, saida=print):
+    """Veredito de um passo do pip-audit. Devolve (código de saída, relatório)."""
+    vigentes, erros, existe = carregar(caminho_excecoes, hoje)
+    auditoria = pathlib.Path(caminho_auditoria)
+    if not auditoria.is_file():
+        saida(f"pip-audit ({rotulo}) não gerou {auditoria}; veredito é o código de saída dele ({codigo_pip_audit}).")
+        for e in erros:
+            saida(f"::error::{e}")
+        return (codigo_pip_audit or (1 if erros else 0)), None
+    dados = json.loads(auditoria.read_text(encoding="utf-8"))
+    deps = dados.get("dependencies", dados if isinstance(dados, list) else [])
+    restantes, ignorados, usados = separar(dados, vigentes)
+    vulneraveis = {d.get("name") for d in deps if d.get("vulns")}
+    saida(f"{rotulo}: {len(deps)} pacote(s) auditado(s), {len(vulneraveis)} com vulnerabilidade conhecida.")
+    _imprimir_achados(restantes, ignorados, rotulo, saida)
+    for e in erros:
+        saida(f"::error::{e}")
+    codigo = _veredito(existe, restantes, ignorados, erros, codigo_pip_audit)
+    if existe and codigo and not restantes and not ignorados:
+        saida(f"pip-audit ({rotulo}) saiu com {codigo_pip_audit} sem achado no JSON; mantendo a falha.")
+    if existe and not codigo and ignorados:
+        saida(f"{rotulo}: todos os achados cobertos por exceção vigente; passo aprovado com aviso.")
+    return codigo, _relatorio(rotulo, existe, erros, ignorados, vigentes, usados)
+
+
+def _tabela_ignoradas(relatorios):
+    ignorados = [(r["rotulo"], a) for r in relatorios for a in r["ignorados"]]
+    if not ignorados:
+        return []
+    linhas = [
+        "### pip-audit: ignoradas por exceção", "",
+        "| passo | pacote | versão | advisory | vence em | faltam | motivo |",
+        "|---|---|---|---|---|---|---|",
+    ]
+    for rotulo, a in ignorados:
+        celulas = [rotulo, a["pacote"], a["versao"], a["id"], a["expira"], f"{a['dias']} dia(s)", a["motivo"]]
+        linhas.append("| " + " | ".join(str(c).replace("|", "\\|") for c in celulas) + " |")
+    return [*linhas, ""]
+
+
+def _sem_uso(relatorios):
+    """Exceções vigentes que não casaram com achado em NENHUM dos relatórios."""
+    todas, usadas = {}, set()
+    for e in (e for r in relatorios for e in r["excecoes"]):
+        chave = (e["id"], nome_canonico(e["pacote"]))
+        todas[chave] = e
+        if e["usada"]:
+            usadas.add(chave)
+    return [todas[k] for k in sorted(set(todas) - usadas)]
 
 
 def resumo(caminhos, saida=print, avisos=None):
     """Markdown das ignoradas nos dois passos; avisa (stderr) exceção que não casou com nada."""
     avisos = avisos or (lambda m: print(m, file=sys.stderr))
-    relatorios = []
-    for c in caminhos:
-        p = pathlib.Path(c)
-        if p.is_file():
-            relatorios.append(json.loads(p.read_text(encoding="utf-8")))
+    relatorios = [
+        json.loads(pathlib.Path(c).read_text(encoding="utf-8")) for c in caminhos if pathlib.Path(c).is_file()
+    ]
     if not any(r["existe"] for r in relatorios):
         return
-    linhas = []
-    ignorados = [(r["rotulo"], a) for r in relatorios for a in r["ignorados"]]
-    if ignorados:
-        linhas += [
-            "### pip-audit: ignoradas por exceção", "",
-            "| passo | pacote | versão | advisory | vence em | faltam | motivo |",
-            "|---|---|---|---|---|---|---|",
-        ]
-        for rotulo, a in ignorados:
-            celulas = [rotulo, a["pacote"], a["versao"], a["id"], a["expira"], f"{a['dias']} dia(s)", a["motivo"]]
-            linhas.append("| " + " | ".join(str(c).replace("|", "\\|") for c in celulas) + " |")
-        linhas.append("")
-    usadas, todas = set(), {}
-    for r in relatorios:
-        for e in r["excecoes"]:
-            chave = (e["id"], nome_canonico(e["pacote"]))
-            todas[chave] = e
-            if e["usada"]:
-                usadas.add(chave)
-    sem_uso = [todas[k] for k in sorted(set(todas) - usadas)]
+    linhas = _tabela_ignoradas(relatorios)
+    sem_uso = _sem_uso(relatorios)
     for e in sem_uso:
         avisos(
             f"::warning::exceção de {e['id']} ({e['pacote']}) não casou com nenhum achado do pip-audit; "
@@ -266,11 +292,23 @@ def resumo(caminhos, saida=print, avisos=None):
         )
     if sem_uso:
         linhas += ["Exceções sem achado (pode remover): " + ", ".join(f"`{e['id']}` ({e['pacote']})" for e in sem_uso), ""]
-    erros = [e for r in relatorios for e in r["erros"]]
+    erros = list(dict.fromkeys(e for r in relatorios for e in r["erros"]))
     if erros:
-        linhas += [f"Exceções reprovadas em `{ARQUIVO}`:", "", *[f"- {e}" for e in dict.fromkeys(erros)], ""]
+        linhas += [f"Exceções reprovadas em `{ARQUIVO}`:", "", *[f"- {e}" for e in erros], ""]
     if linhas:
         saida("\n".join(linhas))
+
+
+def _dentro_da_pasta_atual(caminho):
+    """Caminho resolvido se estiver dentro da pasta atual; None se não.
+
+    O script só lê e grava arquivos do próprio job, na raiz do app (o mesmo
+    cuidado do `auditar_locks.py`): argumento mal formado não faz ele ler, nem
+    sobrescrever, um arquivo qualquer do runner.
+    """
+    base = pathlib.Path.cwd().resolve()
+    alvo = (base / caminho).resolve()
+    return alvo if alvo.is_relative_to(base) else None
 
 
 def argumentos(argv=None):
@@ -290,13 +328,20 @@ def argumentos(argv=None):
 
 def main(argv=None):
     args = argumentos(argv)
+    nomes = args.relatorios if args.comando == "resumo" else [args.auditoria, args.excecoes, args.relatorio or "."]
+    caminhos = [_dentro_da_pasta_atual(c) for c in nomes]
+    fora = [n for n, c in zip(nomes, caminhos, strict=True) if c is None]
+    if fora:
+        print(f"::error::caminho fora da pasta de trabalho: {', '.join(fora)}")
+        return 2
     if args.comando == "resumo":
-        resumo(args.relatorios)
+        resumo(caminhos)
         return 0
+    auditoria, excecoes, relatorio_saida = caminhos
     hoje = args.hoje or datetime.datetime.now(datetime.UTC).date()
-    codigo, relatorio = aplicar(args.auditoria, args.excecoes, args.rotulo, args.codigo_pip_audit, hoje)
+    codigo, relatorio = aplicar(auditoria, excecoes, args.rotulo, args.codigo_pip_audit, hoje)
     if args.relatorio and relatorio is not None:
-        pathlib.Path(args.relatorio).write_text(json.dumps(relatorio, ensure_ascii=False, indent=1), encoding="utf-8")
+        relatorio_saida.write_text(json.dumps(relatorio, ensure_ascii=False, indent=1), encoding="utf-8")
     return codigo
 
 

@@ -59,6 +59,8 @@ DEPENDABOT = "dependabot[bot]"
 AUTOMERGE_NAO = "Auto-merge de CVE: não"
 # Motivo do automerge_dependabot.py para transitiva que muda de versão maior.
 MOTIVO_TRANSITIVA = re.compile(r"^pacote do lock (`[^`]+`) muda de versão maior \(([^)]*)\)")
+# Separador de tabela Markdown de cinco colunas (achados, ignoradas, resumo).
+SEPARADOR_5 = "|---|---|---|---|---|"
 CHECK_FALHOU = {"failure", "timed_out", "cancelled", "action_required", "startup_failure", "stale"}
 
 
@@ -336,7 +338,7 @@ def secao_excecoes(ignorados, erros_excecoes):
         linhas += [
             "", f"### Ignoradas por exceção do app (`{excecoes.ARQUIVO}`)", "",
             "| severidade | pacote | versão | advisory | situação |",
-            "|---|---|---|---|---|",
+            SEPARADOR_5,
         ]
         for a in sorted(ignorados, key=lambda x: (x["excecao"]["expira"], x["pacote"], x["id"])):
             exc = a["excecao"]
@@ -351,33 +353,39 @@ def secao_excecoes(ignorados, erros_excecoes):
     return linhas
 
 
-def corpo_issue(app, lista, casos=None, erro_prs=None, ignorados=(), erros_excecoes=()):
-    linhas = []
-    topo = destaques(casos or [])
-    if topo:
-        linhas += ["> [!CAUTION]", *[f"{t}\n>" for t in topo[:-1]], topo[-1], ""]
-    linhas.append(f"Auditoria agendada do `requirements.lock` da main de **{app}** (o que o CD instala em produção).")
-    if lista:
-        linhas += [
-            "",
-            "| severidade | pacote | versão | advisory | corrigido em |",
-            "|---|---|---|---|---|",
-        ]
-    else:
-        linhas += ["", "Nenhum achado conta: todos estão cobertos por exceção vigente do app."]
+def tabela_achados(lista):
+    if not lista:
+        return ["", "Nenhum achado conta: todos estão cobertos por exceção vigente do app."]
+    linhas = ["", "| severidade | pacote | versão | advisory | corrigido em |", SEPARADOR_5]
     for a in sorted(lista, key=lambda x: (-ORDEM[x["severidade"]], x["pacote"], x["id"])):
         ref = ", ".join(a["ghsa"] or a["cve"] or [a["id"]])
         nota = a["severidade"] + (" (sem nota publicada)" if a["sem_nota"] else "")
         linhas.append(f"| {nota} | {a['pacote']} | {a['versao']} | {ref} | {', '.join(a['correcao']) or 'sem correção'} |")
+    return linhas
+
+
+def para_zerar(lista):
     minimos = {}
     for a in lista:
         if a["correcao"]:
             alvo = max(a["correcao"], key=_chave_versao)
             atual = minimos.get(a["pacote"])
             minimos[a["pacote"]] = alvo if atual is None else max(atual, alvo, key=_chave_versao)
-    if minimos:
-        linhas += ["", "**Para zerar:** " + ", ".join(f"`{p}>={v}`" for p, v in sorted(minimos.items()))]
-        linhas += ["", "Pacote transitivo também se fixa no `requirements.txt` e o lock é regenerado com `gerar_lock.py`."]
+    if not minimos:
+        return []
+    return [
+        "", "**Para zerar:** " + ", ".join(f"`{p}>={v}`" for p, v in sorted(minimos.items())),
+        "", "Pacote transitivo também se fixa no `requirements.txt` e o lock é regenerado com `gerar_lock.py`.",
+    ]
+
+
+def corpo_issue(app, lista, casos=None, erro_prs=None, ignorados=(), erros_excecoes=()):
+    linhas = []
+    topo = destaques(casos or [])
+    if topo:
+        linhas += ["> [!CAUTION]", *[f"{t}\n>" for t in topo[:-1]], topo[-1], ""]
+    linhas.append(f"Auditoria agendada do `requirements.lock` da main de **{app}** (o que o CD instala em produção).")
+    linhas += tabela_achados(lista) + para_zerar(lista)
     if casos is not None or erro_prs:
         linhas += secao_prs(casos or [], erro_prs)
     linhas += secao_excecoes(ignorados, erros_excecoes)
@@ -458,9 +466,9 @@ def main(argv=None):
         return 2
     limite = ORDEM.get(args.fail_on, 99)
     repos = dict(r.partition("=")[::2] for r in args.repo)
-    arquivos_excecoes = dict(r.partition("=")[::2] for r in args.excecoes)
+    arquivos_excecoes = {nome: arq for nome, _, arq in (r.partition("=") for r in args.excecoes)}
     hoje = args.hoje or datetime.datetime.now(datetime.UTC).date()
-    resumo = ["## Auditoria do lock da main", "", "| app | achados | pior | issue | PR parado |", "|---|---|---|---|---|"]
+    resumo = ["## Auditoria do lock da main", "", "| app | achados | pior | issue | PR parado |", SEPARADOR_5]
     reprovados = []
     for item in args.app:
         app, _, caminho = item.partition("=")

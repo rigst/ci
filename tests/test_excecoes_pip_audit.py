@@ -271,6 +271,18 @@ class LinhaDeComandoTests(unittest.TestCase):
         self.assertEqual(r.returncode, 1)
         self.assertIn("venceu em 2027-01-21", r.stdout)
 
+    def test_caminho_fora_da_pasta_de_trabalho_e_recusado(self):
+        pasta = Path(tempfile.mkdtemp())
+        fora = Path(tempfile.mkdtemp()) / "pip-audit.json"
+        fora.write_text(json.dumps(saida()), encoding="utf-8")
+        for args in (["aplicar", "--auditoria", str(fora)],
+                     ["aplicar", "--auditoria", "a.json", "--relatorio", "../r.json"],
+                     ["resumo", str(fora)]):
+            r = subprocess.run([sys.executable, str(SCRIPT), *args],
+                               capture_output=True, text=True, check=False, cwd=pasta)
+            self.assertEqual(r.returncode, 2, args)
+            self.assertIn("::error::caminho fora da pasta de trabalho", r.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()
