@@ -17,6 +17,7 @@ SCRIPT = RAIZ / "scripts" / "auditar_locks.py"
 sys.path.insert(0, str(RAIZ / "scripts"))
 
 import auditar_locks as al  # noqa: E402
+import excecoes_pip_audit as ex  # noqa: E402
 
 
 def saida(*deps):
@@ -230,8 +231,45 @@ class CasarPrsTests(unittest.TestCase):
         self.assertNotIn("PRs do Dependabot", al.corpo_issue("dojo", achados_django()))
 
 
+PILLOW = saida(dep("pillow", "13.0.0", vuln("PYSEC-2026-977", ["CVE-2026-137940", "GHSA-4r8f-9x2q-m7cv"], [])))
+EXCECAO_PILLOW = (
+    '[[excecao]]\nid = "CVE-2026-137940"\npacote = "pillow"\n'
+    'motivo = "ImageMath, que o app não usa"\nexpira = {expira}\n'
+)
+HOJE = datetime.date(2026, 12, 22)
+
+
+class ExcecoesTests(unittest.TestCase):
+    def _vigentes(self, expira="2027-01-21"):
+        return ex.validar([{"id": "CVE-2026-137940", "pacote": "pillow", "motivo": "ImageMath não usado",
+                            "expira": expira}], HOJE)
+
+    def test_vigente_tira_da_contagem_e_marca_na_issue(self):
+        lista = al.classificar(al.achados(PILLOW), consultar=lambda g: "high")
+        vigentes, erros = self._vigentes()
+        contam, ignorados = al.separar_ignorados(lista, vigentes)
+        self.assertEqual((contam, len(ignorados), erros), ([], 1, []))
+        corpo = al.corpo_issue("trilhas", contam, ignorados=ignorados)
+        self.assertIn("Nenhum achado conta", corpo)
+        self.assertIn("| high | pillow | 13.0.0 | GHSA-4r8f-9x2q-m7cv | ignorada até 2027-01-21: ImageMath não usado |", corpo)
+        self.assertEqual(
+            al.titulo("trilhas", contam, ignorados),
+            "[auditoria] trilhas: 0 vulnerabilidade(s) no lock da main + 1 ignorada(s) por exceção até 2027-01-21",
+        )
+
+    def test_vencida_volta_a_contar_e_a_issue_diz_por_que(self):
+        lista = al.classificar(al.achados(PILLOW), consultar=lambda g: "high")
+        vigentes, erros = self._vigentes("2026-12-01")
+        contam, ignorados = al.separar_ignorados(lista, vigentes)
+        self.assertEqual((len(contam), ignorados), (1, []))
+        corpo = al.corpo_issue("trilhas", contam, ignorados=ignorados, erros_excecoes=erros)
+        self.assertIn("| high | pillow | 13.0.0 |", corpo)
+        self.assertIn("**Exceções que não valem**", corpo)
+        self.assertIn("exceção de CVE-2026-137940 venceu em 2026-12-01", corpo)
+
+
 class LinhaDeComandoTests(unittest.TestCase):
-    def _rodar(self, *apps, fail_on="high"):
+    def _rodar(self, *apps, fail_on="high", excecoes=None):
         pasta = Path(tempfile.mkdtemp())
         args = []
         for nome, dados in apps:
@@ -239,8 +277,21 @@ class LinhaDeComandoTests(unittest.TestCase):
             if dados is not None:
                 arquivo.write_text(json.dumps(dados), encoding="utf-8")
             args += ["--app", f"{nome}={arquivo.name}"]
-        return subprocess.run([sys.executable, str(SCRIPT), *args, "--fail-on", fail_on],
-                              capture_output=True, text=True, check=False, cwd=pasta)
+        for nome, toml in (excecoes or {}).items():
+            (pasta / f"{nome}.toml").write_text(toml, encoding="utf-8")
+            args += ["--excecoes", f"{nome}={nome}.toml"]
+        return subprocess.run([sys.executable, str(SCRIPT), *args, "--fail-on", fail_on, "--hoje", "2026-12-22",
+                               "--resumo"], capture_output=True, text=True, check=False, cwd=pasta)
+
+    def test_excecao_vigente_nao_reprova_e_vencida_reprova(self):
+        # Sem GHSA não há consulta de rede: a nota cai em "high" sozinha.
+        dados = saida(dep("pillow", "13.0.0", vuln("PYSEC-2026-977", ["CVE-2026-137940"], [])))
+        r = self._rodar(("trilhas", dados), excecoes={"trilhas": EXCECAO_PILLOW.format(expira='"2027-01-21"')})
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("| trilhas | 0 (+1 ignorada(s) por exceção) | limpo |", r.stdout)
+        r = self._rodar(("trilhas", dados), excecoes={"trilhas": EXCECAO_PILLOW.format(expira='"2026-12-21"')})
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("::warning::trilhas: exceção de CVE-2026-137940 venceu em 2026-12-21", r.stdout)
 
     def test_tudo_limpo_sai_zero(self):
         r = self._rodar(("a", saida(dep("django", "6.1.1"))), ("b", saida()))

@@ -14,7 +14,9 @@ name: Auditoria de dependências
 # zera tudo, qual PR do Dependabot faz isso e por que ele está parado (CI,
 # jobs que falharam, motivo do auto-merge), e fecha sozinha quando o lock da
 # main fica limpo. CVE high/critical parada só por transitiva de versão maior
-# vai para o topo da issue.
+# vai para o topo da issue. Achado coberto por exceção vigente do app
+# (`.pip-audit-excecoes.toml` na main dele) não conta e aparece na issue como
+# "ignorada até D: motivo"; vencida, volta a contar.
 #
 # Os apps são públicos: o lock é baixado sem credencial. O GITHUB_TOKEN serve
 # para as issues daqui e para LER a severidade dos advisories e os PRs,
@@ -89,6 +91,18 @@ jobs:
             pip-audit -r "auditoria/$nome.lock" --require-hashes --disable-pip \
               --progress-spinner off --format json --output "auditoria/$nome.json" || true
             ARGS="$ARGS --app $nome=auditoria/$nome.json --repo $nome=$repo"
+            # Exceção pontual de CVE do app (RUNBOOK, 9.6). 404 é o normal: o
+            # app não tem exceção. Outro erro vira aviso e o achado conta —
+            # na dúvida, a auditoria fica mais severa, não menos.
+            status=$(curl --proto '=https' --proto-redir '=https' --tlsv1.2 -sSL --retry 3 \
+                -o "auditoria/$nome.excecoes.toml" -w '%{http_code}' \
+                "https://raw.githubusercontent.com/$repo/main/.pip-audit-excecoes.toml" || true)
+            if [ "$status" = 200 ]; then
+              ARGS="$ARGS --excecoes $nome=auditoria/$nome.excecoes.toml"
+            else
+              rm -f "auditoria/$nome.excecoes.toml"
+              [ "$status" = 404 ] || echo "::warning::não consegui ler .pip-audit-excecoes.toml de $repo (HTTP $status)"
+            fi
           done
           echo "ARGS_AUDITORIA=$ARGS" >> "$GITHUB_ENV"
 

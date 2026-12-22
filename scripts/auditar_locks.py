@@ -31,6 +31,12 @@ não". PR de CVE high/critical parado só por transitiva de versão maior vai pa
 o topo da issue. Em 12/2026 a issue só dizia "suba o django", e o PR que fazia
 isso ficou dias verde e parado em cinco apps sem ninguém ver.
 
+Com `--excecoes NOME=arquivo.toml` (o `.pip-audit-excecoes.toml` da main do
+app), achado coberto por exceção vigente não conta: aparece na issue como
+"ignorada até D: motivo". Exceção vencida, longa demais ou sem motivo não vale,
+e o achado volta a contar. As regras são as de `excecoes_pip_audit.py`, as
+mesmas do pip-audit no CI de cada PR.
+
 `--seco` imprime o corpo de cada issue em vez de mexer nelas (só lê a API).
 """
 
@@ -41,6 +47,8 @@ import pathlib
 import re
 import subprocess
 import sys
+
+import excecoes_pip_audit as excecoes
 
 ROTULO = "auditoria-dependencias"
 ORDEM = {"low": 1, "medium": 2, "moderate": 2, "high": 3, "critical": 4}
@@ -70,6 +78,11 @@ def argumentos(argv=None):
         help="Repositório do app, para achar os PRs do Dependabot que resolvem. Pode repetir.",
     )
     p.add_argument(
+        "--excecoes", action="append", default=[], metavar="NOME=arquivo.toml",
+        help="Arquivo de exceções do app (.pip-audit-excecoes.toml da main). Pode repetir.",
+    )
+    p.add_argument("--hoje", type=datetime.date.fromisoformat, default=None, help="Data de referência (testes).")
+    p.add_argument(
         "--seco", action="store_true",
         help="Imprime o corpo de cada issue em vez de abrir/editar/fechar (ignora --issues).",
     )
@@ -95,6 +108,7 @@ def achados(dados):
                 "pacote": dep["name"],
                 "versao": dep.get("version", "?"),
                 "id": v["id"],
+                "ids": sorted(ids),
                 "ghsa": sorted(i for i in ids if i.startswith("GHSA-")),
                 "cve": sorted(i for i in ids if i.startswith("CVE-")),
                 "correcao": v.get("fix_versions") or [],
@@ -106,6 +120,18 @@ def severidade_github(ghsa):
     """Severidade do advisory global do GitHub; '' se não achar."""
     r = subprocess.run(["gh", "api", f"/advisories/{ghsa}", "--jq", ".severity"], capture_output=True, text=True, check=False)
     return r.stdout.strip() if r.returncode == 0 else ""
+
+
+def separar_ignorados(lista, vigentes):
+    """(que contam, ignorados). Ignorado leva a exceção vigente que o cobriu."""
+    contam, ignorados = [], []
+    for a in lista:
+        exc = next((e for e in vigentes if excecoes.cobre(e, a["pacote"], set(a["ids"]))), None)
+        if exc is None:
+            contam.append(a)
+        else:
+            ignorados.append({**a, "excecao": exc})
+    return contam, ignorados
 
 
 def classificar(lista, consultar=severidade_github):
@@ -304,17 +330,41 @@ def secao_prs(casos, erro=None):
     return linhas
 
 
-def corpo_issue(app, lista, casos=None, erro_prs=None):
+def secao_excecoes(ignorados, erros_excecoes):
+    linhas = []
+    if ignorados:
+        linhas += [
+            "", f"### Ignoradas por exceção do app (`{excecoes.ARQUIVO}`)", "",
+            "| severidade | pacote | versão | advisory | situação |",
+            "|---|---|---|---|---|",
+        ]
+        for a in sorted(ignorados, key=lambda x: (x["excecao"]["expira"], x["pacote"], x["id"])):
+            exc = a["excecao"]
+            celulas = [
+                a["severidade"], a["pacote"], a["versao"], ", ".join(a["ghsa"] or a["cve"] or [a["id"]]),
+                f"ignorada até {exc['expira'].isoformat()}: {exc['motivo']}",
+            ]
+            linhas.append("| " + " | ".join(c.replace("|", "\\|") for c in celulas) + " |")
+    if erros_excecoes:
+        linhas += ["", f"**Exceções que não valem** (o achado volta a contar; corrija `{excecoes.ARQUIVO}` no app):", ""]
+        linhas += [f"- {e}" for e in erros_excecoes]
+    return linhas
+
+
+def corpo_issue(app, lista, casos=None, erro_prs=None, ignorados=(), erros_excecoes=()):
     linhas = []
     topo = destaques(casos or [])
     if topo:
         linhas += ["> [!CAUTION]", *[f"{t}\n>" for t in topo[:-1]], topo[-1], ""]
-    linhas += [
-        f"Auditoria agendada do `requirements.lock` da main de **{app}** (o que o CD instala em produção).",
-        "",
-        "| severidade | pacote | versão | advisory | corrigido em |",
-        "|---|---|---|---|---|",
-    ]
+    linhas.append(f"Auditoria agendada do `requirements.lock` da main de **{app}** (o que o CD instala em produção).")
+    if lista:
+        linhas += [
+            "",
+            "| severidade | pacote | versão | advisory | corrigido em |",
+            "|---|---|---|---|---|",
+        ]
+    else:
+        linhas += ["", "Nenhum achado conta: todos estão cobertos por exceção vigente do app."]
     for a in sorted(lista, key=lambda x: (-ORDEM[x["severidade"]], x["pacote"], x["id"])):
         ref = ", ".join(a["ghsa"] or a["cve"] or [a["id"]])
         nota = a["severidade"] + (" (sem nota publicada)" if a["sem_nota"] else "")
@@ -330,7 +380,14 @@ def corpo_issue(app, lista, casos=None, erro_prs=None):
         linhas += ["", "Pacote transitivo também se fixa no `requirements.txt` e o lock é regenerado com `gerar_lock.py`."]
     if casos is not None or erro_prs:
         linhas += secao_prs(casos or [], erro_prs)
-    linhas += ["", "_Atualizada sozinha pelo workflow `auditoria-dependencias` do rigst/ci; fecha quando o lock fica limpo._"]
+    linhas += secao_excecoes(ignorados, erros_excecoes)
+    linhas += [
+        "",
+        (
+            "_Atualizada sozinha pelo workflow `auditoria-dependencias` do rigst/ci; fecha quando o lock fica limpo "
+            "(exceção vigente mantém a issue aberta até o pacote ser corrigido)._"
+        ),
+    ]
     return "\n".join(linhas)
 
 
@@ -345,8 +402,14 @@ def pior(lista):
     return max((a["severidade"] for a in lista), key=ORDEM.get, default="")
 
 
-def titulo(app, lista):
-    return f"[auditoria] {app}: {len(lista)} vulnerabilidade(s) no lock da main (pior: {pior(lista)})"
+def titulo(app, lista, ignorados=()):
+    texto = f"[auditoria] {app}: {len(lista)} vulnerabilidade(s) no lock da main"
+    if lista:
+        texto += f" (pior: {pior(lista)})"
+    if ignorados:
+        vence = min(a["excecao"]["expira"] for a in ignorados).isoformat()
+        texto += f" + {len(ignorados)} ignorada(s) por exceção até {vence}"
+    return texto
 
 
 def _gh(*args, entrada=None):
@@ -361,13 +424,14 @@ def issue_aberta(repo, app):
     return None
 
 
-def sincronizar_issue(repo, app, lista, corpo):
+def sincronizar_issue(repo, app, lista, corpo, ignorados=()):
     numero = issue_aberta(repo, app)
-    if lista:
+    if lista or ignorados:
+        nome = titulo(app, lista, ignorados)
         if numero:
-            _gh("issue", "edit", str(numero), "-R", repo, "--title", titulo(app, lista), "--body-file", "-", entrada=corpo)
+            _gh("issue", "edit", str(numero), "-R", repo, "--title", nome, "--body-file", "-", entrada=corpo)
             return f"#{numero} atualizada"
-        url = _gh("issue", "create", "-R", repo, "--label", ROTULO, "--title", titulo(app, lista), "--body-file", "-", entrada=corpo)
+        url = _gh("issue", "create", "-R", repo, "--label", ROTULO, "--title", nome, "--body-file", "-", entrada=corpo)
         return f"aberta {url.strip()}"
     if numero:
         _gh("issue", "close", str(numero), "-R", repo, "--comment", "Lock da main sem vulnerabilidade conhecida. Fechando.")
@@ -394,6 +458,8 @@ def main(argv=None):
         return 2
     limite = ORDEM.get(args.fail_on, 99)
     repos = dict(r.partition("=")[::2] for r in args.repo)
+    arquivos_excecoes = dict(r.partition("=")[::2] for r in args.excecoes)
+    hoje = args.hoje or datetime.datetime.now(datetime.UTC).date()
     resumo = ["## Auditoria do lock da main", "", "| app | achados | pior | issue | PR parado |", "|---|---|---|---|---|"]
     reprovados = []
     for item in args.app:
@@ -406,6 +472,14 @@ def main(argv=None):
             reprovados.append(app)
             continue
         lista = classificar(achados(json.loads(arquivo.read_text(encoding="utf-8"))))
+        vigentes, erros_excecoes = [], []
+        if app in arquivos_excecoes:
+            caminho_exc = _dentro_da_pasta_atual(arquivos_excecoes[app])
+            if caminho_exc is not None:
+                vigentes, erros_excecoes, _ = excecoes.carregar(caminho_exc, hoje)
+        lista, ignorados = separar_ignorados(lista, vigentes)
+        for e in erros_excecoes:
+            print(f"::warning::{app}: {e}")
         casos, erro_prs = None, None
         if lista and app in repos:
             # Consultar os PRs é ajuda, não portão: erro aqui não derruba a auditoria.
@@ -413,21 +487,23 @@ def main(argv=None):
                 casos = casar_prs(lista, prs_dependabot(repos[app]))
             except (subprocess.CalledProcessError, KeyError, TypeError, ValueError) as erro:
                 erro_prs = (getattr(erro, "stderr", "") or repr(erro)).strip()[-300:]
-        corpo = corpo_issue(app, lista, casos, erro_prs) if lista else ""
+        tem_issue = bool(lista or ignorados)
+        corpo = corpo_issue(app, lista, casos, erro_prs, ignorados, erros_excecoes) if tem_issue else ""
         if args.seco:
             estado = "seco"
-            if lista:
-                print(f"\n===== issue de {app}: {titulo(app, lista)}\n{corpo}\n=====\n")
+            if tem_issue:
+                print(f"\n===== issue de {app}: {titulo(app, lista, ignorados)}\n{corpo}\n=====\n")
         elif args.issues:
-            estado = sincronizar_issue(args.issues, app, lista, corpo)
+            estado = sincronizar_issue(args.issues, app, lista, corpo, ignorados)
         else:
             estado = "—"
         parados = "; ".join(
             f"#{pr['numero']} (CVE {caso['nota']}, transitiva {nomes})"
             for caso, pr, _, nomes in parados_por_transitiva(casos or [])
         ) or "—"
-        resumo.append(f"| {app} | {len(lista)} | {pior(lista) or 'limpo'} | {estado} | {parados} |")
-        print(f"{app}: {len(lista)} achado(s), pior {pior(lista) or 'nenhum'}; issue: {estado}")
+        contagem = f"{len(lista)}" + (f" (+{len(ignorados)} ignorada(s) por exceção)" if ignorados else "")
+        resumo.append(f"| {app} | {contagem} | {pior(lista) or 'limpo'} | {estado} | {parados} |")
+        print(f"{app}: {contagem} achado(s), pior {pior(lista) or 'nenhum'}; issue: {estado}")
         if lista and ORDEM[pior(lista)] >= limite:
             reprovados.append(app)
     if args.resumo:
