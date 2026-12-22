@@ -1689,7 +1689,7 @@ passo é o portão do deploy.
 
 Transitiva vulnerável se corrige fixando a versão corrigida no
 `requirements.txt` (com comentário dizendo de quem ela é transitiva) e
-regenerando o lock.
+regenerando o lock. CVE sem versão corrigida: exceção com prazo (9.6).
 
 ### 9.4 Testes em PostgreSQL
 
@@ -1752,6 +1752,55 @@ CVEs) seria mergeado; o PR semanal agrupado do trilhas (#52, com anthropic
 0.x → 2.x, django-redis 6 → 7) vai para revisão. O dojo #70 (django
 6.1.2 → 6.1.4, CVE critical) vai para revisão só pelo `jiter` 0.18 → 0.19, e é
 o caso que o alerta acima descreve.
+
+### 9.6 Exceção pontual de CVE sem correção
+
+Para quando o pip-audit acusa uma CVE **sem versão corrigida publicada**, numa
+parte do pacote que o app não usa. Caso que motivou: Pillow 13.0.0,
+CVE-2026-137940 (`ImageMath`), 22/12/2026, sem nada mais novo no PyPI.
+`soft-fail: pip-audit` não serve: desliga a auditoria inteira, inclusive para
+a próxima CVE que importar.
+
+No app, na raiz, versionado (um bloco por advisory):
+
+```toml
+# .pip-audit-excecoes.toml
+[[excecao]]
+id = "CVE-2026-137940"
+pacote = "pillow"
+motivo = "Falha no ImageMath, que o app não usa; sem versão corrigida no PyPI."
+expira = 2027-01-21
+```
+
+Regras (`scripts/excecoes_pip_audit.py`, as mesmas no CI do PR e na
+auditoria diária):
+
+- `id`: `CVE-…`, `GHSA-…` ou `PYSEC-…`. Casa também com os aliases do achado
+  (o pip-audit pode reportar o PYSEC ou o GHSA e não o CVE). Curinga não existe.
+- `pacote`: precisa casar com o do achado; a mesma CVE em outro pacote conta.
+- `motivo`: obrigatório. Diga por que o app não é afetado.
+- `expira`: `AAAA-MM-DD` (com ou sem aspas), vale até o fim do dia, no
+  **máximo 30 dias** depois de hoje. Vencida ou mais longe que isso reprova o
+  job. Para renovar: nova data e motivo revisto (a correção saiu?).
+- Achado coberto vira `::warning::` com motivo e dias restantes; o passo passa.
+  A tabela do resumo do job lista as ignoradas numa seção própria.
+- Exceção que não casou com achado em nenhum dos dois passos (ambiente e lock)
+  gera aviso "pode remover". Remova assim que o pacote corrigido entrar.
+- App sem o arquivo: nada muda.
+
+Na auditoria diária (9.1), o arquivo é lido da main do app: achado coberto
+aparece na issue como "ignorada até D: motivo" e não conta para o vermelho; a
+issue fica aberta até o pacote ser corrigido. Vencida, o achado volta a contar
+e a issue diz por quê.
+
+Testar antes de commitar no app, com o JSON do pip-audit do lock:
+
+```bash
+pip-audit -r requirements.lock --require-hashes --disable-pip \
+  --format json --output pip-audit-lock.json; codigo=$?
+python CLONE_DO_CI/scripts/excecoes_pip_audit.py aplicar \
+  --auditoria pip-audit-lock.json --rotulo lock --codigo-pip-audit "$codigo"
+```
 
 ## 10. Cabeçalhos de segurança e varreduras do GitHub
 
