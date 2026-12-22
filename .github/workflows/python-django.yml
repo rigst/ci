@@ -871,26 +871,17 @@ jobs:
           # Uma passada só. A primeira versão desta etapa rodava a auditoria
           # duas vezes — uma para o JSON do resumo, outra como portão — e isso
           # é uma consulta a mais à base de advisories em nove repositórios,
-          # a cada PR, para obter exatamente o mesmo resultado. O código de
-          # saída do pip-audit continua sendo o portão; a tabela legível sai
-          # do próprio JSON.
+          # a cada PR, para obter exatamente o mesmo resultado. A tabela
+          # legível e o veredito saem do próprio JSON.
           codigo=0
           pip-audit --progress-spinner off --format json --output pip-audit.json || codigo=$?
-          python - <<'PY'
-          import json, pathlib
-          arquivo = pathlib.Path("pip-audit.json")
-          if not arquivo.is_file():
-              raise SystemExit
-          dados = json.loads(arquivo.read_text(encoding="utf-8"))
-          deps = dados.get("dependencies", dados if isinstance(dados, list) else [])
-          vulneraveis = [d for d in deps if d.get("vulns")]
-          print(f"{len(deps)} dependência(s) auditada(s), {len(vulneraveis)} com vulnerabilidade conhecida.")
-          for d in vulneraveis:
-              for v in d["vulns"]:
-                  correcoes = ", ".join(v.get("fix_versions") or []) or "sem correção publicada"
-                  print(f"  {d.get('name')} {d.get('version')}  {v.get('id')}  -> {correcoes}")
-          PY
-          exit "$codigo"
+          # Quem decide é o script: sem `.pip-audit-excecoes.toml` no app, o
+          # veredito continua sendo o código do pip-audit; com ele, achado
+          # coberto por exceção vigente vira aviso e exceção vencida, longa
+          # demais ou sem motivo reprova (RUNBOOK, 9.6).
+          python .ci-shared/scripts/excecoes_pip_audit.py aplicar \
+            --auditoria pip-audit.json --rotulo ambiente --codigo-pip-audit "$codigo" \
+            --relatorio pip-audit-excecoes-ambiente.json
 
       # O passo acima audita o que o pip resolve HOJE a partir do
       # requirements.txt — transitivas na versão mais nova. Produção não
@@ -912,22 +903,9 @@ jobs:
           codigo=0
           pip-audit -r "$LOCK" --require-hashes --disable-pip \
             --progress-spinner off --format json --output pip-audit-lock.json || codigo=$?
-          python - <<'PY'
-          import json, pathlib
-          arquivo = pathlib.Path("pip-audit-lock.json")
-          if not arquivo.is_file():
-              raise SystemExit
-          deps = json.loads(arquivo.read_text(encoding="utf-8")).get("dependencies", [])
-          vulneraveis = [d for d in deps if d.get("vulns")]
-          print(f"lock: {len(deps)} pacote(s), {len(vulneraveis)} com vulnerabilidade conhecida.")
-          for d in vulneraveis:
-              for v in d["vulns"]:
-                  correcoes = ", ".join(v.get("fix_versions") or []) or "sem correção publicada"
-                  print(f"  {d.get('name')} {d.get('version')}  {v.get('id')}  -> {correcoes}")
-          if vulneraveis:
-              print("Transitiva vulnerável: fixe a versão corrigida no requirements.txt e regenere o lock.")
-          PY
-          exit "$codigo"
+          python .ci-shared/scripts/excecoes_pip_audit.py aplicar \
+            --auditoria pip-audit-lock.json --rotulo lock --codigo-pip-audit "$codigo" \
+            --relatorio pip-audit-excecoes-lock.json
 
       # A severidade entra por variável de ambiente, e não interpolada no corpo
       # do script: `${{ }}` é substituído como texto antes de o shell ver a
@@ -975,6 +953,10 @@ jobs:
                   ids = ", ".join(v.get("id", "?") for v in d["vulns"])
                   print(f"- `{d.get('name')}` {d.get('version')} — {ids}")
           PY
+          # Ignoradas por exceção numa seção própria; a exceção que não casou
+          # com achado em nenhum dos dois passos vira aviso "pode remover".
+          python .ci-shared/scripts/excecoes_pip_audit.py resumo \
+            pip-audit-excecoes-ambiente.json pip-audit-excecoes-lock.json >> "$GITHUB_STEP_SUMMARY"
 
   # 5. gitleaks — segredos no diff e no histórico.
   gitleaks:
